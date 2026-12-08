@@ -15,12 +15,13 @@
 [![Score](https://img.shields.io/badge/Macro_F1-0.920_🏆-gold?style=flat-square)](.)
 [![IIT Madras](https://img.shields.io/badge/IIT_Madras-DS_Programme-003366?style=flat-square)](.)
 [![Term](https://img.shields.io/badge/Term-T1_2026-orange?style=flat-square)](.)
+[![Demo](https://img.shields.io/badge/🤗_Live_Demo-Hugging_Face_Space-ffd21e?style=flat-square)](https://huggingface.co/spaces/Shrishti03/Messy_Mashup_Music_Genre_Classifier)
 
 ---
 
 ### 🌟 An end-to-end deep learning solution using the Audio Spectrogram Transformer (AST) with synthetic mashup augmentation and ESC-50 noise injection to classify music genres from noisy, mixed audio — achieving a **Macro F1 of 0.920** on the test leaderboard.
 
-🚀 [Quick Start](#-getting-started) • 🏆 [Results](#-results--performance) • 🧠 [Models](#-model-architectures) • 🔬 [Experiments](#-experiment-history) • 📖 [Documentation](#-training-setup)
+🎧 [Live Demo](https://huggingface.co/spaces/Shrishti03/Messy_Mashup_Music_Genre_Classifier) • 🚀 [Quick Start](#-getting-started) • 🏆 [Results](#-results--performance) • 🧠 [Models](#-model-architectures) • 🔬 [Experiments](#-experiment-history) • 📖 [Documentation](#-training-setup)
 
 </div>
 
@@ -78,8 +79,9 @@ Instead of clean, well-produced songs, the test data consists of **noisy mashups
                         ▼
 ┌─────────────────────────────────────────────────────────┐
 │         Synthetic Mashup Generation                     │
+│  • Each stem drawn from a random song of the genre      │
 │  • Random volume weights per stem: Uniform(0.5, 1.5)   │
-│  • ESC-50 noise injection: Uniform(0.05, 0.20)          │
+│  • ESC-50 noise on 70% of mashups (0.2 × noise)         │
 │  • 800 mashups/genre × 10 genres = 8,000 total files    │
 └───────────────────────┬─────────────────────────────────┘
                         │
@@ -111,7 +113,7 @@ Instead of clean, well-produced songs, the test data consists of **noisy mashups
 └───────────────────────┬─────────────────────────────────┘
                         │
                         ▼
-               Average Logits → argmax → 🎵 Genre Label
+               Confidence-weighted average of logits → argmax → 🎵 Genre Label
 ```
 
 ---
@@ -120,8 +122,10 @@ Instead of clean, well-produced songs, the test data consists of **noisy mashups
 
 - 🎛️ **Synthetic Mashup Augmentation** — 8,000 pre-generated noisy mashup files built from real stems to bridge the train-test distribution gap
 - 🔊 **ESC-50 Noise Injection** — Environmental noise added at randomized intensities during training to simulate test conditions
+- ⏱️ **Time-domain augmentation** — random time shift and time stretch (rate 0.9–1.1) on every training crop
 - 🤖 **Audio Spectrogram Transformer** — Pretrained on AudioSet; self-attention enables global temporal reasoning across the full spectrogram
-- 📸 **Multi-Crop TTA** — 36-crop sliding window inference (3 time shifts × 12 crops) for stable, noise-robust predictions
+- 📸 **Multi-Crop TTA** — 36-crop sliding window inference (3 time shifts × 12 crops), confidence-weighted, for stable, noise-robust predictions
+- 🧩 **Reusable inference module** — [`src/inference.py`](src/inference.py) runs the same 36-crop inference on any audio file or on the full test set
 - 📊 **Weights & Biases Tracking** — Every experiment logged with training loss and validation F1 per step
 - 🧪 **10 Experiments** — Systematic exploration from simple CNN to fine-tuned AST, documenting every failure and fix
 
@@ -217,29 +221,34 @@ messy_mashup/
 ### 🔀 Data Splitting
 
 - **Total songs:** 1,000 (100 per genre)
-- **Split:** 80/20 stratified by genre
-  - 🟢 **800 training songs** → used to generate 8,000 synthetic mashups
-  - 🔵 **200 validation songs** → held out in original stem form (never seen during training)
+- **Synthetic set:** 8,000 mashups (800 per genre), each mixing stems from random songs of one genre
+- **Split:** the 8,000 mashups are split 80/20, stratified by genre (6,400 train / 1,600 validation)
+
+> ⚠️ The split is done on mashups, not on songs, so the same songs' stems can appear in both training and validation
+> mashups. Validation F1 is therefore optimistic. The hidden test leaderboard (0.920) is the reliable number.
 
 ### 🎛️ Mashup Construction (per training sample)
 
 ```python
-# 1. Load all 4 stems at 16,000 Hz for 10 seconds each
-stems = [load(s, sr=16000, duration=10) for s in [drums, bass, vocals, others]]
+# 1. For each stem type, pick a random song of the genre and load that stem at 16,000 Hz
+tracks = [load(random_song(genre) / stem, sr=16000) for stem in ["drums", "bass", "vocals", "other"]]
 
-# 2. Pad/trim each stem to exactly 160,000 samples
-stems = [pad_or_trim(s, 160000) for s in stems]
+# 2. Trim all stems to the shortest one
+tracks = [t[:min_len] for t in tracks]
 
 # 3. Apply random volume weights
 weights = np.random.uniform(0.5, 1.5, size=4)
-mix = sum(w * s for w, s in zip(weights, stems))
+mix = sum(w * t for w, t in zip(weights, tracks))
 
-# 4. Add ESC-50 noise at random loudness
-noise = load_random_esc50_clip()
-mix += np.random.uniform(0.05, 0.20) * noise
+# 4. On 70% of mashups, add an ESC-50 clip at 0.2 loudness over a random half-length window
+if random.random() < 0.7:
+    mix[start:start + half] += 0.2 * noise[:half]
 
 # 5. Normalize
-mix = mix / (np.max(np.abs(mix)) + 1e-9)
+mix = mix / (np.max(np.abs(mix)) + 1e-6)
+
+# Training-time augmentation (every epoch, on a random 10 s crop):
+#   + ESC-50 noise at Uniform(0.05, 0.20), random roll of ±2,000 samples, time stretch Uniform(0.9, 1.1)
 ```
 
 ---
@@ -310,9 +319,13 @@ The final score of **0.920** emerged only on the 10th attempt. Nine experiments 
 
 | 🤖 Model | 📉 Start Loss | 📈 Best Val Loss | 🎯 Best Val F1 | 🔑 Best Epoch |
 |---|---|---|---|---|
-| AST | ~0.60 | ~0.18 | **0.920** | Epoch 3 |
+| AST | ~0.60 | ~0.18 | 0.92–0.95 † | — |
 | CNN | ~2.30 | ~1.05 | 0.551 | Epoch 8 |
 | ResNet18 | ~2.30 | ~1.40 | 0.812 | Epoch 3 |
+
+† Validation F1 for AST is optimistic because songs are shared between the train and validation mashups (see
+[Data Splitting](#-data-splitting)). One logged run in `notebooks/ast-experiment-log.ipynb` reaches 0.925 at epoch 2
+and 0.951 at epoch 4. **0.920 is the hidden test leaderboard score.**
 
 The AST training loss dropped steadily from ~0.60 → ~0.17 with no spikes, confirming stable fine-tuning. CNN and ResNet18 both started at ~2.30 and displayed classic overfitting signatures in later epochs (training loss down, validation loss up).
 
@@ -337,14 +350,17 @@ Scales the loudest point to 1.0. Ensures quiet and loud recordings produce spect
 
 Files shorter than 10 seconds are zero-padded. Each crop is normalized independently and passed through the model.
 
-### Step 3 — ➕ Average and Decide
+### Step 3 — ➕ Confidence-Weighted Average and Decide
 
 ```python
-logits_avg = logits_sum / n_crops          # simple arithmetic mean
-pred = torch.argmax(logits_avg, dim=1).item()  # genre with highest avg logit
+weight = softmax(logits_crop).max()             # how confident the model is on this crop
+logits_sum += weight * logits_crop
+final_logits = logits_sum / total_weight
+pred = final_logits.argmax()                    # genre with highest weighted logit
 ```
 
-Averaging over 36 crops smooths out noise on individual segments and ensures every part of the audio contributes to the final prediction.
+Averaging over 36 crops smooths out noise on individual segments, and weighting by confidence lets clean, clear
+segments count more than segments drowned in noise. (CNN / ResNet18 use a plain mean over 8 crops.)
 
 ---
 
@@ -373,7 +389,8 @@ Averaging over 36 crops smooths out noise on individual segments and ensures eve
 | 🐢 Slow to train | 86M parameters — ~3 hours per run on a single GPU |
 | 🔗 Pretrained weight dependency | Training AST from scratch on 1,000 songs would likely fail |
 | ⏱️ Fixed 10s context window | Cannot connect patterns across longer musical progressions (e.g. 30s developments) |
-| 🎵 Tempo stretching not simulated | Test mashups include time-stretched stems; this gap was not closed in training augmentation |
+| 🔀 Song-level leakage in validation | Train/val split is on mashups, not songs, so validation F1 overstates generalisation |
+| 🎵 Limited tempo augmentation | Time stretch is only ±10%; test mashups are tempo-synchronised across songs, which may need wider ranges |
 | 📦 Static training data | 8,000 mashup files generated once and reused; on-the-fly generation would add more variety |
 
 ---
@@ -399,49 +416,64 @@ Architecture still matters — AST beat the CNN by nearly **40 F1 points**. But 
 ```
 23f2004336-dl-genai-project-t12026/
 │
-├── 📓 final-notebook.ipynb          # Main training & inference notebook
-├── 📄 project_report.pdf            # Full written report (T1 2026)
-├── 📁 submissions/
-│   └── submission.csv               # Final leaderboard submission
-├── 📁 outputs/
-│   ├── best_ast_model.pt            # Best AST checkpoint (val F1)
-│   ├── best_cnn_model.pt            # Best CNN checkpoint
-│   └── best_resnet_model.pt         # Best ResNet18 checkpoint
-└── README.md                        # This file
+├── notebooks/
+│   ├── 01-eda-milestone.ipynb       # Milestone 1: dataset exploration and baseline
+│   ├── messy-mashup-final.ipynb     # Final notebook: AST, CNN and ResNet18 training + inference
+│   └── ast-experiment-log.ipynb     # Raw AST experiment log (earlier attempts, W&B training output)
+├── src/
+│   └── inference.py                 # 36-crop AST inference for one file or the full test set
+├── reports/
+│   └── 23f2004336_DG_T12026.pdf     # Full written project report (T1 2026)
+├── requirements.txt
+└── README.md
 ```
+
+Model checkpoints are not stored in the repo (the AST checkpoint is ~345 MB). The trained model runs in the
+[live demo on Hugging Face Spaces](https://huggingface.co/spaces/Shrishti03/Messy_Mashup_Music_Genre_Classifier).
 
 ---
 
 ## 🚀 Getting Started
 
-### Prerequisites
+### Try it without installing anything
 
-```bash
-pip install torch torchaudio transformers librosa datasets wandb
-pip install numpy pandas scikit-learn tqdm
-```
+Upload a `.wav` clip to the [Hugging Face Space](https://huggingface.co/spaces/Shrishti03/Messy_Mashup_Music_Genre_Classifier).
 
-### Clone the Repository
+### Install
 
 ```bash
 git clone https://github.com/23f2004336/23f2004336-dl-genai-project-t12026.git
 cd 23f2004336-dl-genai-project-t12026
+pip install -r requirements.txt
 ```
 
-### Dataset Setup
+### Run inference
 
-1. Download the competition dataset from the Kaggle competition page
-2. Place it in the project root under `messy_mashup/`
-3. Ensure the ESC-50 dataset is present under `messy_mashup/ESC-50-master/`
+```bash
+# one file
+python -m src.inference --checkpoint ast_model_2.pth --audio my_clip.wav
 
-### Run Training
+# full competition test set -> submission.csv
+python -m src.inference --checkpoint ast_model_2.pth \
+    --test-csv messy_mashup/test.csv --data-root messy_mashup --out submission.csv
+```
 
-Open `final-notebook.ipynb` in Jupyter or Kaggle and run all cells sequentially. The notebook handles:
+Or from Python:
 
-- Synthetic mashup generation (8,000 files)
-- AST / CNN / ResNet18 training
-- Validation monitoring via W&B
-- Multi-crop inference and CSV submission generation
+```python
+from src.inference import load_model, predict_file
+
+model, extractor, device = load_model("ast_model_2.pth")
+print(predict_file("my_clip.wav", model, extractor, device))
+```
+
+### Re-train
+
+1. Download the competition dataset from the Kaggle competition page and place it under `messy_mashup/`
+   (with ESC-50 under `messy_mashup/ESC-50-master/`).
+2. Open `notebooks/messy-mashup-final.ipynb` on Kaggle (GPU). The AST training cells are commented out in the saved
+   copy (they were run once, then disabled so the notebook only re-runs inference). Uncomment the AST section to
+   generate the 8,000 synthetic mashups, fine-tune AST with W&B logging, and write a submission CSV.
 
 ---
 
